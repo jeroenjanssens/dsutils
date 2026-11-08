@@ -7,12 +7,16 @@
 #       trim [height] [width]
 #
 #       By default, output is trimmed to 10 lines and the width of the terminal.
-#       Pass a negative number to disable trimming the height and or width. 
-#       Before trimming, tabs are expanded to spaces.
+#       Pass a negative number to disable trimming the height and or width.
+#       Tabs are expanded to spaces (every 8 columns).
+#
+#       Widths are in terminal columns: wide characters (such as CJK and most
+#       emoji) take two columns, and combining marks take none. Lines that
+#       aren't valid UTF-8 are measured in bytes.
 #
 # EXAMPLES
 #       seq 100 | trim
-#       seq 100 | trim 20 
+#       seq 100 | trim 20
 #       seq 100 | trim 20 40
 #       seq 100 | trim -1 40
 #       seq 100 | trim 20 -1
@@ -26,26 +30,108 @@ set -euf -o pipefail
 HEIGHT="${1:-10}"
 WIDTH="${2:-$(tput cols)}"
 
-expand |
-awk -v height="${HEIGHT}" -v width="${WIDTH}" \
-'function tprint() {
-    if (width > 0 && length($0) > width) {
-        print substr($0, 1, width - 1) "…"
-    } else {
-        print
-    }
+# Perl instead of awk: mawk (Ubuntu's awk) counts bytes, so it cut lines with
+# multibyte characters too early, in the middle of a character. This uses
+# only what Ubuntu's perl-base provides (no modules).
+exec perl -e '
+use strict;
+
+my ($height, $width) = @ARGV;
+$height = 0 + ($height || 0);
+$width = 0 + ($width || 0);
+
+my $ELLIPSIS = "\x{2026}";
+my $ELLIPSIS_BYTES = "\xE2\x80\xA6";
+
+# Characters that take up zero or two columns
+my $NOT_ONE_COLUMN = qr/[\p{Mn}\p{Me}\p{Cf}\p{East_Asian_Width=Wide}\p{East_Asian_Width=Fullwidth}]/;
+
+# Columns that a character takes up in a terminal
+sub char_width {
+    my ($c) = @_;
+    return 0 if $c =~ /[\p{Mn}\p{Me}\p{Cf}]/;
+    return 2 if $c =~ /[\p{East_Asian_Width=Wide}\p{East_Asian_Width=Fullwidth}]/;
+    return 1;
 }
 
-height <= 0 || NR <= height {
-    tprint()
+# Width of a line without tabs, in columns
+sub line_width {
+    my ($line) = @_;
+    return length $line unless $line =~ $NOT_ONE_COLUMN;
+    my $zero = () = $line =~ /[\p{Mn}\p{Me}\p{Cf}]/g;
+    my $wide = () = $line =~ /[\p{East_Asian_Width=Wide}\p{East_Asian_Width=Fullwidth}]/g;
+    return length($line) - $zero + $wide;
 }
 
-END {
-    if (height > 0) {
-        if (NR == height + 1) {
-            tprint()
-        } else if (NR > height + 1) {
-            print "… with " (NR - height) " more lines"
+# Expand tabs; return the line and its width in columns
+sub expand_tabs {
+    my ($line, $is_bytes) = @_;
+    return ($line, length $line) if $is_bytes && index($line, "\t") < 0;
+    return ($line, length $line) if $line =~ /\A[\x20-\x7E]*\z/;
+    return ($line, line_width($line)) if index($line, "\t") < 0;
+    my ($out, $col) = ("", 0);
+    for my $c (split //, $line) {
+        if ($c eq "\t") {
+            my $n = 8 - $col % 8;
+            $out .= " " x $n;
+            $col += $n;
+        } else {
+            $out .= $c;
+            $col += $is_bytes ? 1 : char_width($c);
         }
     }
-}'
+    return ($out, $col);
+}
+
+# The longest start of $line that fits in $max columns
+sub cut {
+    my ($line, $max, $is_bytes) = @_;
+    # Every character is one column wide
+    return substr($line, 0, $max) if $is_bytes || $line !~ $NOT_ONE_COLUMN;
+    my ($out, $col) = ("", 0);
+    for my $c (split //, $line) {
+        my $w = char_width($c);
+        last if $col + $w > $max;
+        $out .= $c;
+        $col += $w;
+    }
+    return $out;
+}
+
+sub tprint {
+    my ($line) = @_;
+    # Fast path: printable ASCII
+    if ($line =~ /\A[\x20-\x7E]*\z/) {
+        $line = substr($line, 0, $width - 1) . $ELLIPSIS_BYTES if $width > 0 && length($line) > $width;
+        print $line, "\n";
+        return;
+    }
+    # Decode UTF-8; if the line is not valid UTF-8, keep it as bytes
+    my $is_bytes = !utf8::decode($line);
+    my ($out, $cols) = expand_tabs($line, $is_bytes);
+    if ($width > 0 && $cols > $width) {
+        $out = cut($out, $width - 1, $is_bytes) . ($is_bytes ? $ELLIPSIS_BYTES : $ELLIPSIS);
+    }
+    utf8::encode($out) unless $is_bytes;
+    print $out, "\n";
+}
+
+my ($n, $last) = (0, undef);
+while (my $line = <STDIN>) {
+    chomp $line;
+    $n++;
+    if ($height <= 0 || $n <= $height) {
+        tprint($line);
+    } else {
+        $last = $line;
+    }
+}
+
+if ($height > 0) {
+    if ($n == $height + 1) {
+        tprint($last);
+    } elsif ($n > $height + 1) {
+        print $ELLIPSIS_BYTES, " with ", $n - $height, " more lines\n";
+    }
+}
+' -- "${HEIGHT}" "${WIDTH}"

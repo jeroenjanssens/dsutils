@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+#
+# Tests for trim. Usage: tests/test-trim [path/to/trim]
+#
+# Each check compares the exact output (bytes) and requires an empty stderr.
+
+set -uo pipefail
+
+TRIM="${1:-$(cd "$(dirname "$0")/.." && pwd)/trim}"
+PASS=0
+FAIL=0
+
+# check NAME EXPECTED COMMAND: run COMMAND with bash; `trim` is the trim under
+# test. EXPECTED is a printf format for the expected output.
+check() {
+  local name="$1" expected actual stderr
+  expected="$(printf "$2"; echo x)"
+  stderr="$(mktemp)"
+  actual="$(trim() { "$TRIM" "$@"; }; export -f trim 2> /dev/null; eval "$3" 2> "$stderr"; echo x)"
+  if [ "$actual" == "$expected" ] && [ ! -s "$stderr" ]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $name"
+    echo "  expected: $(printf '%s' "${expected%x}" | od -c | head -5)"
+    echo "  actual:   $(printf '%s' "${actual%x}" | od -c | head -5)"
+    [ -s "$stderr" ] && echo "  stderr:   $(head -3 "$stderr")"
+  fi
+  rm -f "$stderr"
+}
+
+# --- height ---
+check "default height is 10" \
+  '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n… with 90 more lines\n' 'seq 100 | trim "" 80'
+check "custom height" '1\n2\n3\n… with 97 more lines\n' 'seq 100 | trim 3 80'
+check "fewer lines than height" '1\n2\n' 'seq 2 | trim 3 80'
+check "exactly height lines" '1\n2\n3\n' 'seq 3 | trim 3 80'
+check "height + 1 lines: print the last one instead of a summary" '1\n2\n3\n4\n' 'seq 4 | trim 3 80'
+check "height + 1 lines: the last one is trimmed too" \
+  '1\n2\nabcd…\n' 'printf "1\n2\nabcdefghij\n" | trim 2 5'
+check "negative height: all lines" "$(seq 30 | sed 's/$/\\n/' | tr -d '\n')" 'seq 30 | trim -1 80'
+check "zero height: all lines" '1\n2\n3\n' 'seq 3 | trim 0 80'
+check "many lines are counted" '1\n2\n… with 99998 more lines\n' 'seq 100000 | trim 2 80'
+check "empty input" '' 'printf "" | trim'
+check "last line without newline" 'abc\n' 'printf abc | trim 10 80'
+check "empty lines are kept" '\n\na\n' 'printf "\n\na\n" | trim 10 80'
+
+# --- width (ASCII) ---
+check "shorter than width" 'abc\n' 'echo abc | trim 10 5'
+check "exactly width" 'abcde\n' 'echo abcde | trim 10 5'
+check "longer than width" 'abcd…\n' 'echo abcdefghij | trim 10 5'
+check "width 1" '…\n' 'echo abc | trim 10 1'
+check "negative width: no trimming" 'abcdefghij\n' 'echo abcdefghij | trim 10 -1'
+check "zero width: no trimming" 'abcdefghij\n' 'echo abcdefghij | trim 10 0'
+check "spaces count" '  a …\n' 'echo "  a  b  c" | trim 10 5'
+check "width from tput" "$(printf 'x%.0s' $(seq 39))…\\n" \
+  'printf "x%.0s" $(seq 100) | TERM=xterm COLUMNS=40 trim 10'
+
+# --- tabs ---
+check "tab expands to the next multiple of 8" 'a       b\n' 'printf "a\tb\n" | trim 10 80'
+check "tab at column 8" '12345678        x\n' 'printf "12345678\tx\n" | trim 10 80'
+check "tabs count for the width" 'a      …\n' 'printf "a\tb\n" | trim 10 8'
+check "tab after a multibyte character" 'é       x\n' 'printf "é\tx\n" | trim 10 80'
+check "tab after a wide character" '日      x\n' 'printf "日\tx\n" | trim 10 80'
+
+# --- multibyte characters ---
+BOX100="$(printf '─%.0s' $(seq 100))"
+BOX79="$(printf '─%.0s' $(seq 79))"
+export BOX100
+check "box drawing (3 bytes per character)" "$BOX79…\\n" 'printf "%s\n" "$BOX100" | trim 10 80'
+E80="$(printf 'é%.0s' $(seq 80))"
+export E80
+check "80 accented characters fit in 80 columns" "$E80\\n" 'printf "%s\n" "$E80" | trim 10 80'
+check "accented characters are cut whole" 'ééé…\n' 'echo éééééé | trim 10 4'
+check "summary line is valid UTF-8" '1\n… with 2 more lines\n' 'seq 3 | trim 1 80'
+
+# --- wide characters (2 columns) ---
+check "CJK fits" '日本語\n' 'echo 日本語 | trim 10 6'
+check "CJK is cut by columns" '日本語テ…\n' 'echo 日本語テキスト | trim 10 10'
+check "a wide character that doesn't fit is left out" 'a日…\n' 'echo a日本 | trim 10 4'
+check "emoji take 2 columns" '😀😀😀😀…\n' 'echo 😀😀😀😀😀😀😀😀😀😀 | trim 10 9'
+check "fullwidth forms take 2 columns" 'ＡＢ…\n' 'echo ＡＢＣＤ | trim 10 6'
+
+# --- zero-width characters ---
+COMBINING="$(printf 'e\xcc\x81%.0s' $(seq 10))"
+export COMBINING
+check "combining marks take no columns" "$COMBINING\\n" 'printf "%s\n" "$COMBINING" | trim 10 10'
+check "combining marks stay with their character" \
+  "$(printf 'e\xcc\x81%.0s' $(seq 4))…\\n" 'printf "%s\n" "$COMBINING" | trim 10 5'
+check "zero-width joiner takes no columns" 'a\xe2\x80\x8db\n' 'printf "a\xe2\x80\x8db\n" | trim 10 2'
+
+# --- invalid UTF-8: bytes, as before ---
+check "invalid UTF-8 passes through" '\xff\xfe ok\n' 'printf "\xff\xfe ok\n" | trim 10 80'
+check "invalid UTF-8 is measured in bytes" '\xff\xff\xff\xff…\n' 'printf "\xff%.0s" $(seq 10) | trim 10 5'
+check "Latin-1 passes through" 'caf\xe9\n' 'printf "caf\xe9\n" | trim 10 80'
+check "one invalid line doesn't affect the next" '\xffabc…\n────…\n' \
+  'printf "\xffabcdefgh\n%s\n" "$BOX100" | trim 10 5'
+
+# --- other ---
+check "carriage returns are kept" 'a\r\n' 'printf "a\r\n" | trim 10 80'
+check "escape sequences count as characters (unchanged)" '\x1b[3…\n' 'printf "\x1b[31mred\x1b[0m\n" | trim 10 4'
+check "non-numeric arguments mean no trimming" '1\n2\n3\n' 'seq 3 | trim abc xyz'
+
+echo "trim: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
