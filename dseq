@@ -14,4 +14,5 @@
 #
 # Author: Jeroen Janssens
 
-seq -f "%g day" "$@" | date --file - +%F
+set -o pipefail
+seq -f "%g day" -- "$@" | date --file - +%F
